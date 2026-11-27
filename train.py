@@ -1,11 +1,13 @@
-"""Treino do aluno: imitação do bot heurístico + PPO (clip) + GAE + critic.
+"""Treino do aluno: imitação + DAgger do bot heurístico, depois PPO.
 
 Fluxo:
   1. Clonagem de comportamento: o agente aprende a imitar o `heuristic`
      usando só a observação (41, 15, 15) que ele terá no torneio.
-  2. Aquecimento do critic: a rede de política fica congelada por alguns
-     episódios, enquanto o critic aprende a estimar o valor dos estados.
-  3. PPO contra o adversário escolhido, partindo da política imitada.
+  2. DAgger: o agente joga, o bot corrige a ação nos estados que o próprio
+     agente visita, e a rede é retreinada com tudo isso acumulado.
+  3. Aquecimento do critic: a política fica congelada por poucos episódios.
+  4. PPO contra o adversário escolhido, com uma perda de imitação que vai
+     decaindo (evita que a política se desfaça no começo do PPO).
 
 Exemplos:
     python train.py --episodes 300
@@ -26,7 +28,7 @@ import torch.nn.functional as F
 
 from agent import N_ACTIONS, PolicyNet
 from tankgrid import TankGridConfig, TankGridGame
-from tankgrid.agents import make_bot
+from tankgrid.agents import HeuristicBot, make_bot
 from tankgrid.env import TankGridEnv
 from tankgrid.observations import N_SPATIAL, ObservationBuilder, encode_action
 
@@ -51,7 +53,7 @@ def parse_args(argv=None):
     p.add_argument("--clip", type=float, default=0.2)
     p.add_argument("--epochs", type=int, default=4)
     p.add_argument("--batch-size", type=int, default=256)
-    p.add_argument("--episodes-per-update", type=int, default=1)
+    p.add_argument("--episodes-per-update", type=int, default=2)
     p.add_argument("--value-coef", type=float, default=0.5)
     p.add_argument("--entropy-coef", type=float, default=0.005)
     p.add_argument("--target-kl", type=float, default=0.03)
@@ -61,9 +63,17 @@ def parse_args(argv=None):
                    help="partidas do bot para gerar demonstrações; 0 desliga")
     p.add_argument("--bc-stride", type=int, default=2,
                    help="grava 1 de cada N passos do mundo")
-    p.add_argument("--bc-max-samples", type=int, default=30000)
-    p.add_argument("--bc-epochs", type=int, default=8)
+    p.add_argument("--bc-max-samples", type=int, default=40000)
+    p.add_argument("--bc-epochs", type=int, default=25)
     p.add_argument("--bc-lr", type=float, default=1e-3)
+    p.add_argument("--dagger-rounds", type=int, default=5)
+    p.add_argument("--dagger-episodes", type=int, default=3,
+                   help="partidas do agente por rodada de DAgger")
+    p.add_argument("--dagger-epochs", type=int, default=6)
+    p.add_argument("--bc-coef", type=float, default=0.3,
+                   help="peso inicial da perda de imitação durante o PPO")
+    p.add_argument("--bc-decay", type=int, default=150,
+                   help="episódios até a perda de imitação chegar a 0")
     p.add_argument("--critic-warmup", type=int, default=5,
                    help="episódios com a política congelada após a imitação")
     # Recompensa extra (só no treino; o torneio avalia vitória/placar)
@@ -118,6 +128,7 @@ def collect_demos(config, games, stride, max_samples, seed):
         game_seed = seed + 10_000 + g
         game = TankGridGame(config, seed=game_seed)
         builder = ObservationBuilder(game, config.view_size)
+        teacher = HeuristicBot(seed=game_seed + 3, noise=0.0)
         bots = [make_bot(pair[0], seed=game_seed + 1,
                          view_size=config.view_size),
                 make_bot(pair[1], seed=game_seed + 2,
@@ -136,7 +147,9 @@ def collect_demos(config, games, stride, max_samples, seed):
                     obs = builder.observe(tank.id)
                     spatial.append(obs[:N_SPATIAL].astype(np.float16))
                     scalars.append(obs[N_SPATIAL:, 0, 0].astype(np.float16))
-                    labels.append(encode_action(move, shoot, tank.team))
+                    t_move, t_shoot, _ = teacher.act(game, tank)
+                    labels.append(encode_action(t_move, t_shoot,
+                                                tank.team))
             game.step(actions)
         print(f"  demonstrações: partida {g + 1}/{games} "
               f"({len(labels)} amostras)")
@@ -146,45 +159,86 @@ def collect_demos(config, games, stride, max_samples, seed):
             "labels": np.asarray(labels, dtype=np.int64)}
 
 
-def behavior_clone(net, data, args, device):
+def make_demo_tensors(data):
+    """Arrays numpy (float16) -> tensores que compartilham memória."""
+    return (torch.from_numpy(data["spatial"]),
+            torch.from_numpy(data["scalars"]),
+            torch.from_numpy(data["labels"]))
+
+
+def demo_batch(demo, idx, device):
+    """Reconstrói obs (B, 41, 15, 15) a partir dos arrays compactos."""
+    sp, sc, y = demo
+    s = sp[idx].to(device).float()
+    v = sc[idx].to(device).float()[:, :, None, None]
+    x = torch.cat([s, v.expand(-1, -1, s.shape[2], s.shape[3])], dim=1)
+    return x, y[idx].to(device)
+
+
+def merge_demos(a, b):
+    return {k: np.concatenate([a[k], b[k]]) for k in a}
+
+
+def behavior_clone(net, data, args, device, epochs):
     """Treina a política por entropia cruzada nas ações do bot."""
-    sp = torch.from_numpy(data["spatial"])
-    sc = torch.from_numpy(data["scalars"])
-    y = torch.from_numpy(data["labels"])
-    n = y.shape[0]
+    demo = make_demo_tensors(data)
+    n = demo[2].shape[0]
     gen = torch.Generator().manual_seed(args.seed)
     perm = torch.randperm(n, generator=gen)
     n_val = max(1, n // 20)
     val_idx, train_idx = perm[:n_val], perm[n_val:]
     optimizer = torch.optim.Adam(net.parameters(), lr=args.bc_lr)
 
-    def make_x(idx):
-        s = sp[idx].to(device).float()
-        v = sc[idx].to(device).float()[:, :, None, None]
-        return torch.cat([s, v.expand(-1, -1, s.shape[2], s.shape[3])],
-                         dim=1)
-
-    for epoch in range(1, args.bc_epochs + 1):
+    for epoch in range(1, epochs + 1):
         order = train_idx[torch.randperm(len(train_idx), generator=gen)]
         total, batches = 0.0, 0
         for start in range(0, len(order), args.batch_size):
-            idx = order[start:start + args.batch_size]
-            loss = F.cross_entropy(net(make_x(idx)), y[idx].to(device))
+            x, y = demo_batch(demo, order[start:start + args.batch_size],
+                              device)
+            loss = F.cross_entropy(net(x), y)
             optimizer.zero_grad()
             loss.backward()
             nn.utils.clip_grad_norm_(net.parameters(), 1.0)
             optimizer.step()
             total += loss.item()
             batches += 1
-        with torch.no_grad():
-            correct = 0
-            for start in range(0, len(val_idx), 1024):
-                idx = val_idx[start:start + 1024]
-                pred = net(make_x(idx)).argmax(dim=-1).cpu()
-                correct += int((pred == y[idx]).sum())
-        print(f"  imitação época {epoch}/{args.bc_epochs} | "
-              f"loss {total / max(batches, 1):.3f} | "
-              f"acerto val {100.0 * correct / len(val_idx):.1f}%")
+        if epoch % 5 == 0 or epoch == epochs or epoch == 1:
+            with torch.no_grad():
+                correct = 0
+                for start in range(0, len(val_idx), 1024):
+                    x, y = demo_batch(demo, val_idx[start:start + 1024],
+                                      device)
+                    correct += int((net(x).argmax(dim=-1) == y).sum())
+            print(f"  imitação época {epoch}/{epochs} | "
+                  f"loss {total / max(batches, 1):.3f} | "
+                  f"acerto val {100.0 * correct / len(val_idx):.1f}%")
+
+
+def dagger_round(env, act_fn, teacher, seeds, beta, rng):
+    """O agente joga; o bot (sem ruído) rotula cada estado visitado.
+
+    Com probabilidade `beta` a ação executada é a do bot (mantém a partida
+    em situações razoáveis); caso contrário, a do agente.
+    """
+    spatial, scalars, labels, results = [], [], [], []
+    for seed in seeds:
+        obs, info = env.reset(seed=seed)
+        done = False
+        while not done:
+            tank = env.game.tanks[info["acting_tank"]]
+            move, shoot, _ = teacher.act(env.game, tank)
+            label = encode_action(move, shoot, tank.team)
+            spatial.append(obs[:N_SPATIAL].astype(np.float16))
+            scalars.append(obs[N_SPATIAL:, 0, 0].astype(np.float16))
+            labels.append(label)
+            action = label if rng.random() < beta else act_fn(obs)
+            obs, _, terminated, truncated, info = env.step(int(action))
+            done = bool(terminated or truncated)
+        results.append((int(info.get("winner") == 0),
+                        tuple(info.get("score", (0, 0)))))
+    data = {"spatial": np.stack(spatial), "scalars": np.stack(scalars),
+            "labels": np.asarray(labels, dtype=np.int64)}
+    return data, results
 
 
 def set_policy_trainable(net, flag: bool) -> None:
@@ -289,7 +343,8 @@ def flatten_rollout(groups, advantages, returns):
     return data
 
 
-def ppo_update(net, optimizer, data, args, device):
+def ppo_update(net, optimizer, data, args, device, demo=None,
+               bc_coef=0.0):
     obs = torch.as_tensor(np.stack(data["obs"]), dtype=torch.float32,
                           device=device)
     act = torch.as_tensor(data["act"], dtype=torch.long, device=device)
@@ -323,6 +378,11 @@ def ppo_update(net, optimizer, data, args, device):
                                      (v_clipped - ret[idx]) ** 2).mean()
             loss = (pi_loss + args.value_coef * v_loss
                     - args.entropy_coef * entropy)
+            if demo is not None and bc_coef > 0:
+                didx = torch.randint(0, demo[2].shape[0],
+                                     (args.batch_size,))
+                dx, dy = demo_batch(demo, didx, device)
+                loss = loss + bc_coef * F.cross_entropy(net(dx), dy)
             optimizer.zero_grad()
             loss.backward()
             nn.utils.clip_grad_norm_(net.parameters(), args.grad_clip)
@@ -374,6 +434,7 @@ def main(argv=None) -> None:
 
     net = PolicyNet(n_actions).to(device)
     did_bc = False
+    demos = None
     if args.resume:
         state = torch.load(args.resume, map_location=device,
                            weights_only=True)
@@ -386,8 +447,32 @@ def main(argv=None) -> None:
                               args.bc_max_samples, args.seed)
         print(f"  {len(demos['labels'])} amostras em "
               f"{time.time() - t0:.0f}s; treinando a política...")
-        behavior_clone(net, demos, args, device)
-        del demos
+        behavior_clone(net, demos, args, device, args.bc_epochs)
+
+        teacher = HeuristicBot(seed=args.seed + 5, noise=0.0)
+        dag_rng = np.random.default_rng(args.seed)
+
+        def student_act(obs):
+            with torch.no_grad():
+                x = torch.as_tensor(obs, dtype=torch.float32,
+                                    device=device).unsqueeze(0)
+                dist = torch.distributions.Categorical(
+                    logits=net(x).squeeze(0))
+                return int(dist.sample().item())
+
+        for r in range(args.dagger_rounds):
+            beta = 0.5 * (1.0 - r / max(1, args.dagger_rounds))
+            seeds = [args.seed + 20_000 + 100 * r + e
+                     for e in range(args.dagger_episodes)]
+            new_data, results = dagger_round(env, student_act, teacher,
+                                             seeds, beta, dag_rng)
+            demos = merge_demos(demos, new_data)
+            res = " ".join(f"{s[0]}-{s[1]}" for _, s in results)
+            wins_r = sum(w for w, _ in results)
+            print(f"DAgger {r + 1}/{args.dagger_rounds} (beta {beta:.2f}) | "
+                  f"vitórias {wins_r}/{len(results)} | placares {res} | "
+                  f"{len(demos['labels'])} amostras")
+            behavior_clone(net, demos, args, device, args.dagger_epochs)
         save_checkpoint(args.out, net, 0, config, obs_shape, n_actions,
                         algorithm="bc")
         did_bc = True
@@ -401,6 +486,7 @@ def main(argv=None) -> None:
     print(f"PPO | gamma={args.gamma} lambda={args.gae_lambda} "
           f"lr={args.lr} | imitação={'sim' if did_bc else 'não'}")
 
+    demo_t = make_demo_tensors(demos) if demos is not None else None
     warmup = args.critic_warmup if did_bc else 0
     frozen = warmup > 0
     if frozen:
@@ -444,7 +530,12 @@ def main(argv=None) -> None:
                     break
             batch["adv"] = np.asarray(batch["adv"], dtype=np.float32)
             batch["ret"] = np.asarray(batch["ret"], dtype=np.float32)
-            stats = ppo_update(net, optimizer, batch, args, device)
+            bc_coef = 0.0
+            if demo_t is not None and not frozen:
+                bc_coef = args.bc_coef * max(
+                    0.0, 1.0 - episode / max(1, args.bc_decay))
+            stats = ppo_update(net, optimizer, batch, args, device,
+                               demo=demo_t, bc_coef=bc_coef)
 
             for info, total, opp in infos:
                 won = int(info.get("winner") == 0)
@@ -460,7 +551,7 @@ def main(argv=None) -> None:
                           f"passos {info.get('step', 0):3d} | "
                           f"pi {stats['pi']:7.4f} v {stats['v']:7.4f} "
                           f"ent {stats['ent']:5.2f} kl {stats['kl']:7.4f} | "
-                          f"win20 {rate:5.1f}%")
+                          f"bc {bc_coef:.2f} | win20 {rate:5.1f}%")
 
             if args.save_every and episode % args.save_every == 0:
                 save_checkpoint(args.out, net, episode, config, obs_shape,

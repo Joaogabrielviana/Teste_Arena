@@ -20,6 +20,11 @@ N_CHANNELS = 41
 VIEW_SIZE = 15
 N_ACTIONS = 81
 
+# Temperatura da amostragem no jogo (< 1 aproxima do argmax). Uma política
+# imitada/treinada costuma ser pouco confiante; sortear dela "como está"
+# equivale a jogar com muito ruído. Ajuste entre 0.3 e 1.0 com o play.py.
+TEMPERATURE = 0.5
+
 
 class PolicyNet(nn.Module):
     """CNN + MLP com duas cabeças (política e valor).
@@ -100,7 +105,7 @@ class Agent:
         logits = self.net(x).squeeze(0)
         if greedy:
             return int(logits.argmax(dim=-1).item())
-        probs = torch.softmax(logits, dim=-1)
+        probs = torch.softmax(logits / TEMPERATURE, dim=-1)
         action = torch.multinomial(probs, num_samples=1,
                                    generator=self._generator)
         return int(action.item())
