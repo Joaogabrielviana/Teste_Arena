@@ -6,8 +6,11 @@ Fluxo:
   2. DAgger: o agente joga, o bot corrige a ação nos estados que o próprio
      agente visita, e a rede é retreinada com tudo isso acumulado.
   3. Aquecimento do critic: a política fica congelada por poucos episódios.
-  4. PPO contra o adversário escolhido, com uma perda de imitação que vai
-     decaindo (evita que a política se desfaça no começo do PPO).
+  4. PPO conservador, ancorado por uma perda de imitação que decai até um
+     piso (>0), para a política não se desfazer.
+  O `policy.pt` só é sobrescrito quando a avaliação (partidas separadas, na
+  temperatura do torneio) melhora; o PPO não consegue piorar o arquivo.
+  Também são gravados `policy_bc.pt` (pós-imitação) e `policy_last.pt`.
 
 Exemplos:
     python train.py --episodes 300
@@ -26,7 +29,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from agent import N_ACTIONS, PolicyNet
+from agent import N_ACTIONS, TEMPERATURE, PolicyNet
 from tankgrid import TankGridConfig, TankGridGame
 from tankgrid.agents import HeuristicBot, make_bot
 from tankgrid.env import TankGridEnv
@@ -47,16 +50,16 @@ def parse_args(argv=None):
     p.add_argument("--warmup-random", type=int, default=0,
                    help="episódios iniciais contra 'random'")
     p.add_argument("--max-steps", type=int, default=800)
-    p.add_argument("--lr", type=float, default=1e-4)
+    p.add_argument("--lr", type=float, default=3e-5)
     p.add_argument("--gamma", type=float, default=0.995)
     p.add_argument("--gae-lambda", type=float, default=0.95)
     p.add_argument("--clip", type=float, default=0.2)
-    p.add_argument("--epochs", type=int, default=4)
+    p.add_argument("--epochs", type=int, default=3)
     p.add_argument("--batch-size", type=int, default=256)
-    p.add_argument("--episodes-per-update", type=int, default=2)
+    p.add_argument("--episodes-per-update", type=int, default=4)
     p.add_argument("--value-coef", type=float, default=0.5)
-    p.add_argument("--entropy-coef", type=float, default=0.005)
-    p.add_argument("--target-kl", type=float, default=0.03)
+    p.add_argument("--entropy-coef", type=float, default=0.001)
+    p.add_argument("--target-kl", type=float, default=0.01)
     p.add_argument("--grad-clip", type=float, default=0.5)
     # Imitação (clonagem de comportamento)
     p.add_argument("--bc-games", type=int, default=30,
@@ -66,14 +69,20 @@ def parse_args(argv=None):
     p.add_argument("--bc-max-samples", type=int, default=40000)
     p.add_argument("--bc-epochs", type=int, default=25)
     p.add_argument("--bc-lr", type=float, default=1e-3)
-    p.add_argument("--dagger-rounds", type=int, default=5)
-    p.add_argument("--dagger-episodes", type=int, default=3,
+    p.add_argument("--bc-batch-size", type=int, default=512)
+    p.add_argument("--dagger-rounds", type=int, default=8)
+    p.add_argument("--dagger-episodes", type=int, default=4,
                    help="partidas do agente por rodada de DAgger")
     p.add_argument("--dagger-epochs", type=int, default=6)
     p.add_argument("--bc-coef", type=float, default=0.3,
                    help="peso inicial da perda de imitação durante o PPO")
     p.add_argument("--bc-decay", type=int, default=150,
-                   help="episódios até a perda de imitação chegar a 0")
+                   help="episódios até a perda de imitação chegar ao piso")
+    p.add_argument("--bc-floor", type=float, default=0.1,
+                   help="peso mínimo da perda de imitação (não vai a zero)")
+    p.add_argument("--eval-episodes", type=int, default=20,
+                   help="partidas por avaliação; 0 desliga a guarda do melhor")
+    p.add_argument("--eval-every", type=int, default=50)
     p.add_argument("--critic-warmup", type=int, default=5,
                    help="episódios com a política congelada após a imitação")
     # Recompensa extra (só no treino; o torneio avalia vitória/placar)
@@ -159,16 +168,19 @@ def collect_demos(config, games, stride, max_samples, seed):
             "labels": np.asarray(labels, dtype=np.int64)}
 
 
-def make_demo_tensors(data):
-    """Arrays numpy (float16) -> tensores que compartilham memória."""
-    return (torch.from_numpy(data["spatial"]),
-            torch.from_numpy(data["scalars"]),
-            torch.from_numpy(data["labels"]))
+def make_demo_tensors(data, device=None):
+    """Arrays numpy (float16) -> tensores; na GPU, o dataset fica lá."""
+    tensors = [torch.from_numpy(data[k])
+               for k in ("spatial", "scalars", "labels")]
+    if device is not None and device.type == "cuda":
+        tensors = [t.to(device) for t in tensors]
+    return tuple(tensors)
 
 
 def demo_batch(demo, idx, device):
     """Reconstrói obs (B, 41, 15, 15) a partir dos arrays compactos."""
     sp, sc, y = demo
+    idx = idx.to(sp.device)
     s = sp[idx].to(device).float()
     v = sc[idx].to(device).float()[:, :, None, None]
     x = torch.cat([s, v.expand(-1, -1, s.shape[2], s.shape[3])], dim=1)
@@ -181,8 +193,10 @@ def merge_demos(a, b):
 
 def behavior_clone(net, data, args, device, epochs):
     """Treina a política por entropia cruzada nas ações do bot."""
-    demo = make_demo_tensors(data)
+    demo = make_demo_tensors(data, device)
     n = demo[2].shape[0]
+    bs = args.bc_batch_size
+    t_start = time.time()
     gen = torch.Generator().manual_seed(args.seed)
     perm = torch.randperm(n, generator=gen)
     n_val = max(1, n // 20)
@@ -192,9 +206,8 @@ def behavior_clone(net, data, args, device, epochs):
     for epoch in range(1, epochs + 1):
         order = train_idx[torch.randperm(len(train_idx), generator=gen)]
         total, batches = 0.0, 0
-        for start in range(0, len(order), args.batch_size):
-            x, y = demo_batch(demo, order[start:start + args.batch_size],
-                              device)
+        for start in range(0, len(order), bs):
+            x, y = demo_batch(demo, order[start:start + bs], device)
             loss = F.cross_entropy(net(x), y)
             optimizer.zero_grad()
             loss.backward()
@@ -211,7 +224,8 @@ def behavior_clone(net, data, args, device, epochs):
                     correct += int((net(x).argmax(dim=-1) == y).sum())
             print(f"  imitação época {epoch}/{epochs} | "
                   f"loss {total / max(batches, 1):.3f} | "
-                  f"acerto val {100.0 * correct / len(val_idx):.1f}%")
+                  f"acerto val {100.0 * correct / len(val_idx):.1f}% | "
+                  f"{(time.time() - t_start) / 60.0:.1f} min")
 
 
 def dagger_round(env, act_fn, teacher, seeds, beta, rng):
@@ -402,10 +416,39 @@ def ppo_update(net, optimizer, data, args, device, demo=None,
     return {k: v / max(count, 1) for k, v in stats.items()}
 
 
+def evaluate(env, net, device, args, episodes, seed0):
+    """Joga `episodes` partidas contra `args.opponent`, como no torneio
+    (amostragem com TEMPERATURE). Devolve (taxa de vitória, (V, E, D))."""
+    saved = env.opponent
+    env.opponent = make_bot(args.opponent, seed=seed0, view_size=15)
+    wins = draws = losses = 0
+    try:
+        for i in range(episodes):
+            obs, info = env.reset(seed=seed0 + i)
+            done = False
+            while not done:
+                with torch.no_grad():
+                    x = torch.as_tensor(obs, dtype=torch.float32,
+                                        device=device).unsqueeze(0)
+                    logits = net(x).squeeze(0) / TEMPERATURE
+                    action = torch.distributions.Categorical(
+                        logits=logits).sample()
+                obs, _, term, trunc, info = env.step(int(action.item()))
+                done = bool(term or trunc)
+            winner = info.get("winner")
+            wins += int(winner == 0)
+            losses += int(winner == 1)
+            draws += int(winner == -1)
+    finally:
+        env.opponent = saved
+    return wins / max(1, episodes), (wins, draws, losses)
+
+
 def main(argv=None) -> None:
     args = parse_args(argv)
-    if args.episodes < 1:
-        raise SystemExit("--episodes precisa ser maior que zero")
+    if args.episodes < 0:
+        raise SystemExit("--episodes não pode ser negativo "
+                         "(0 = só imitação/DAgger)")
     if args.episodes_per_update < 1:
         raise SystemExit("--episodes-per-update precisa ser maior que zero")
     if args.max_steps < 1:
@@ -433,6 +476,26 @@ def main(argv=None) -> None:
                          f"ações={n_actions}")
 
     net = PolicyNet(n_actions).to(device)
+    out_path = Path(args.out)
+    bc_path = str(out_path.with_name(out_path.stem + "_bc.pt"))
+    last_path = str(out_path.with_name(out_path.stem + "_last.pt"))
+    best = {"rate": -1.0}
+
+    def eval_and_keep(ep_no):
+        """Avalia e só sobrescreve `args.out` se for o melhor até agora."""
+        if not args.eval_episodes:
+            return
+        rate, (w, d, l) = evaluate(env, net, device, args,
+                                   args.eval_episodes, 50_000)
+        mark = ""
+        if rate > best["rate"]:
+            best["rate"] = rate
+            save_checkpoint(args.out, net, ep_no, config, obs_shape,
+                            n_actions)
+            mark = "  <- melhor até agora (salvo em " + args.out + ")"
+        print(f"  AVALIAÇÃO ep {ep_no}: {w}V {d}E {l}D "
+              f"({100 * rate:.0f}% de vitórias){mark}")
+
     did_bc = False
     demos = None
     if args.resume:
@@ -440,6 +503,11 @@ def main(argv=None) -> None:
                            weights_only=True)
         net.load_state_dict(state["model"] if "model" in state else state)
         print(f"continuando de {args.resume}")
+        if args.bc_games > 0 and args.bc_coef > 0:
+            demos = collect_demos(config, args.bc_games, args.bc_stride,
+                                  args.bc_max_samples, args.seed)
+            print(f"regularização: {len(demos['labels'])} amostras do bot "
+                  f"(use --bc-coef 0 para desligar)")
     elif args.bc_games > 0:
         print(f"imitação: coletando até {args.bc_games} partidas do bot...")
         t0 = time.time()
@@ -457,7 +525,7 @@ def main(argv=None) -> None:
                 x = torch.as_tensor(obs, dtype=torch.float32,
                                     device=device).unsqueeze(0)
                 dist = torch.distributions.Categorical(
-                    logits=net(x).squeeze(0))
+                    logits=net(x).squeeze(0) / TEMPERATURE)
                 return int(dist.sample().item())
 
         for r in range(args.dagger_rounds):
@@ -473,9 +541,13 @@ def main(argv=None) -> None:
                   f"vitórias {wins_r}/{len(results)} | placares {res} | "
                   f"{len(demos['labels'])} amostras")
             behavior_clone(net, demos, args, device, args.dagger_epochs)
-        save_checkpoint(args.out, net, 0, config, obs_shape, n_actions,
+        save_checkpoint(bc_path, net, 0, config, obs_shape, n_actions,
                         algorithm="bc")
+        print(f"imitação + DAgger concluídos em "
+              f"{(time.time() - t0) / 60.0:.1f} min | salvo em {bc_path}")
         did_bc = True
+
+    eval_and_keep(0)   # linha de base: o PPO só vale se superar isto
 
     optimizer = torch.optim.Adam(net.parameters(), lr=args.lr)
     n_params = sum(p.numel() for p in net.parameters())
@@ -486,7 +558,8 @@ def main(argv=None) -> None:
     print(f"PPO | gamma={args.gamma} lambda={args.gae_lambda} "
           f"lr={args.lr} | imitação={'sim' if did_bc else 'não'}")
 
-    demo_t = make_demo_tensors(demos) if demos is not None else None
+    demo_t = (make_demo_tensors(demos, device)
+              if demos is not None else None)
     warmup = args.critic_warmup if did_bc else 0
     frozen = warmup > 0
     if frozen:
@@ -494,6 +567,8 @@ def main(argv=None) -> None:
         print(f"critic: política congelada nos primeiros {warmup} episódios")
 
     started = time.time()
+    next_eval = args.eval_every
+    next_save = args.save_every
     wins: list[int] = []
     episode = 0
     current_opp = first_opp
@@ -525,27 +600,28 @@ def main(argv=None) -> None:
                 for key in batch:
                     batch[key].extend(episode_data[key])
                 total_reward = sum(g["rew"] for g in buf["groups"])
-                infos.append((info, float(total_reward), want))
+                infos.append((episode, info, float(total_reward), want))
                 if episode >= args.episodes:
                     break
             batch["adv"] = np.asarray(batch["adv"], dtype=np.float32)
             batch["ret"] = np.asarray(batch["ret"], dtype=np.float32)
             bc_coef = 0.0
             if demo_t is not None and not frozen:
-                bc_coef = args.bc_coef * max(
-                    0.0, 1.0 - episode / max(1, args.bc_decay))
+                frac = max(0.0, 1.0 - episode / max(1, args.bc_decay))
+                bc_coef = args.bc_floor + (args.bc_coef
+                                           - args.bc_floor) * frac
             stats = ppo_update(net, optimizer, batch, args, device,
                                demo=demo_t, bc_coef=bc_coef)
 
-            for info, total, opp in infos:
+            for ep_no, info, total, opp in infos:
                 won = int(info.get("winner") == 0)
                 if opp == args.opponent:
                     wins.append(won)
                 score = info.get("score", (0, 0))
-                if args.log_every and episode % args.log_every == 0:
+                if args.log_every and ep_no % args.log_every == 0:
                     w = wins[-20:]
                     rate = 100.0 * sum(w) / len(w) if w else 0.0
-                    print(f"ep {episode:5d} | vs {opp:9s} | "
+                    print(f"ep {ep_no:5d} | vs {opp:9s} | "
                           f"retorno {total:8.2f} | vitória {won} | "
                           f"placar {score[0]}-{score[1]} | "
                           f"passos {info.get('step', 0):3d} | "
@@ -553,19 +629,36 @@ def main(argv=None) -> None:
                           f"ent {stats['ent']:5.2f} kl {stats['kl']:7.4f} | "
                           f"bc {bc_coef:.2f} | win20 {rate:5.1f}%")
 
-            if args.save_every and episode % args.save_every == 0:
-                save_checkpoint(args.out, net, episode, config, obs_shape,
+            if args.save_every and episode >= next_save:
+                next_save += args.save_every
+                save_checkpoint(last_path, net, episode, config, obs_shape,
                                 n_actions)
+                if not args.eval_episodes:
+                    save_checkpoint(args.out, net, episode, config,
+                                    obs_shape, n_actions)
+            if args.eval_episodes and args.eval_every and \
+                    episode >= next_eval:
+                next_eval += args.eval_every
+                eval_and_keep(episode)
             if args.max_minutes and \
                     (time.time() - started) / 60.0 >= args.max_minutes:
                 print(f"limite de {args.max_minutes:g} min atingido")
                 break
+        if episode > 0:
+            eval_and_keep(episode)
     finally:
         env.close()
-        save_checkpoint(args.out, net, episode, config, obs_shape,
+        save_checkpoint(last_path, net, episode, config, obs_shape,
                         n_actions)
+        if not args.eval_episodes:
+            save_checkpoint(args.out, net, episode, config, obs_shape,
+                            n_actions)
 
-    print(f"checkpoint salvo em {args.out}")
+    if args.eval_episodes:
+        print(f"melhor avaliação: {100 * best['rate']:.0f}% de vitórias "
+              f"-> {args.out} (último estado em {last_path})")
+    else:
+        print(f"checkpoint salvo em {args.out}")
     print(f"tempo: {(time.time() - started) / 60.0:.1f} min | "
           f"episódios: {episode}")
     print(f"para assistir: python play.py --weights {args.out}")
