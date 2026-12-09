@@ -3,6 +3,8 @@
   "integrantes": [
     {"nome": "João Gabriel Ribeiro Viana", "matricula": "12411bcc099"},
     {"nome": "Gabryel Tomaz Fernandes", "matricula": "12411bcc067"}
+    {"nome": "Eric Rhaysllier Silva", "matricula": "12411bcc107"}
+
   ],
   "alteracoes": "Descreva o que você mudou em agent.py e no algoritmo de treino."
 }
